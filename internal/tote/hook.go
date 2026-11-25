@@ -249,7 +249,7 @@ func RunHook(in io.Reader, out io.Writer) {
 		fail(&CheckError{Class: "config", Err: err})
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), checkDeadline)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.CheckDeadline(checkDeadline))
 	defer cancel()
 	if err := runHook(ctx, cfg, hook, emit); err != nil {
 		fail(err)
@@ -352,7 +352,7 @@ find:
 				modes = append(modes, false)
 			}
 			for _, exact := range modes {
-				if r, err := Render(events, Target{Full: reply, Prefix: head, Exact: exact}, Window); err == nil {
+				if r, err := cfg.RenderForCheck(events, Target{Full: reply, Prefix: head, Exact: exact}); err == nil {
 					rend = r
 					break find
 				}
@@ -367,15 +367,12 @@ find:
 		skip("reply not found in transcript", extra)
 		return nil
 	}
-	// a project can keep some sessions away from the checker's API, e.g. any turn whose window read production user
-	// content: nothing is sent, and only the pattern's name is logged, never the matching text. The pattern is
-	// matched against the window that would be sent, not the whole transcript
-	if cfg.SkipIf != nil && cfg.SkipIf.MatchString(strings.ReplaceAll(rend.Stable, Chunk, "\n\n")+"\n\n"+rend.Tail) {
+	res, err := (&Checker{Cfg: cfg}).Check(ctx, rend)
+	if errors.Is(err, errSkipIfMatched) {
 		emit(notice("tote: not checked; this turn's transcript matches TOTE_SKIP_IF, so it is not sent to the checker"))
 		skip("TOTE_SKIP_IF matched", nil)
 		return nil
 	}
-	res, err := (&Checker{Cfg: cfg}).Check(ctx, rend)
 	if err != nil {
 		return err
 	}

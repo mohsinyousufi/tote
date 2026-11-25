@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // MinChars is the reply length below which a reply is not checked: shorter replies rarely carry checkable claims.
@@ -17,6 +18,14 @@ const MinChars = 400
 
 // Config is what the environment sets. TOTE_SKIP_IF and TOTE_REDACT are baked into the hook command by `tote
 // install`; the rest can be set in Claude Code's environment.
+//
+// TOTE_WINDOW_TOKENS limits the entire serialized input at three UTF-8 bytes per estimated
+// token. In this mode the 32,768-token context must have room for at least one output token.
+// The output allowance is the remaining context, up to 16,000 tokens.
+//
+// TOTE_DEADLINE_SECONDS sets the total check time. Each request attempt reserves the smaller
+// of 20 seconds and half that deadline. For deadlines above 120 seconds, the installed
+// Claude Code hook also needs a longer external timeout.
 type Config struct {
 	Model, Effort string
 	DailyUSD      float64 // the cap, when DailySet
@@ -29,6 +38,8 @@ type Config struct {
 	StateDir      string
 	EnvFile       string // where the API key file is looked for
 	Home          string
+	WindowTokens  int           // complete estimated input budget; zero uses the original transcript window
+	Deadline      time.Duration // zero uses the caller's original deadline
 }
 
 // LoadConfig reads the environment. A malformed number is returned as an error, so the hook can fail closed on it.
@@ -44,6 +55,20 @@ func LoadConfig() (*Config, error) {
 	}
 	c.StateDir = StateDir()
 	var errs []error
+	positiveInt := func(name string, maxValue int64) int64 {
+		raw, set := os.LookupEnv(name)
+		if !set {
+			return 0
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 || n > maxValue {
+			errs = append(errs, fmt.Errorf("%s=%q must be an integer between 1 and %d", name, raw, maxValue))
+			return 0
+		}
+		return n
+	}
+	c.WindowTokens = int(positiveInt("TOTE_WINDOW_TOKENS", math.MaxInt))
+	c.Deadline = time.Duration(positiveInt("TOTE_DEADLINE_SECONDS", math.MaxInt64/int64(time.Second))) * time.Second
 	if v := os.Getenv("TOTE_DAILY_USD"); v != "" {
 		f, err := strconv.ParseFloat(v, 64)
 		if err != nil || !(f > 0) || math.IsInf(f, 0) { // !(f > 0) also rejects NaN
@@ -65,6 +90,20 @@ func LoadConfig() (*Config, error) {
 		c.SkipIf, c.SkipIfErr = regexp.Compile(v) // compiled once; an invalid pattern fails closed at hook time
 	}
 	return c, errors.Join(errs...)
+}
+
+// CheckDeadline preserves the separate hook and CLI defaults when the override is unset.
+func (c *Config) CheckDeadline(fallback time.Duration) time.Duration {
+	if c.Deadline > 0 {
+		return c.Deadline
+	}
+	return fallback
+}
+
+// Each SDK attempt leaves 20 seconds for the hook, or half the deadline for short checks.
+func (c *Config) requestTimeout() time.Duration {
+	d := c.CheckDeadline(checkDeadline)
+	return d - min(20*time.Second, d/2)
 }
 
 func envOr(k, def string) string {

@@ -8,11 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -283,10 +284,12 @@ func buildBlocks(r *Rendered, numbered string) []anthropic.ContentBlockParamUnio
 	return append(blocks, anthropic.NewTextBlock("YOUR REPLY\n\n"+numbered))
 }
 
+const defaultMaxTokens = 16_000
+
 func buildParams(model, effort string, blocks []anthropic.ContentBlockParamUnion) anthropic.MessageNewParams {
 	return anthropic.MessageNewParams{
 		Model:     model,
-		MaxTokens: 16000,
+		MaxTokens: defaultMaxTokens,
 		System: []anthropic.TextBlockParam{{
 			Text:         System,
 			CacheControl: anthropic.CacheControlEphemeralParam{TTL: anthropic.CacheControlEphemeralTTLTTL1h},
@@ -297,6 +300,70 @@ func buildParams(model, effort string, blocks []anthropic.ContentBlockParamUnion
 			Format: anthropic.JSONOutputFormatParam{Schema: schema()},
 		},
 	}
+}
+
+// Estimate one token per three UTF-8 bytes, rounding up. Measuring the SDK's serialized
+// body also charges for JSON escaping, the schema, cache markers and message framing.
+const bytesPerToken = 3
+const localContextTokens = 32_768
+
+// requestParams updates the caller's private copy of the rendered window so the skip
+// pattern and cache key see exactly the transcript included in these parameters.
+func (cfg *Config) requestParams(r *Rendered, numbered string) (anthropic.MessageNewParams, error) {
+	build := func() anthropic.MessageNewParams {
+		return buildParams(cfg.Model, cfg.Effort, buildBlocks(r, numbered))
+	}
+	if cfg.WindowTokens == 0 {
+		return build(), nil
+	}
+	limit := min(cfg.WindowTokens, localContextTokens-1) * bytesPerToken
+	var evidence []string
+	if r.blocks != nil {
+		r.Stable, evidence, r.Tail = r.budgetTranscript()
+	}
+	// An already flattened Rendered has no reliable eviction boundaries. Treat it all as fixed.
+	params := build()
+	measure := func(p anthropic.MessageNewParams) (int, error) {
+		body, err := p.MarshalJSON()
+		if err != nil {
+			return 0, &CheckError{Class: "input_budget", Err: err}
+		}
+		if len(body) > limit {
+			return 0, &CheckError{Class: "input_budget", Err: fmt.Errorf("request uses %d bytes, budget allows %d", len(body), limit)}
+		}
+		return len(body), nil
+	}
+	size, err := measure(params)
+	if err != nil {
+		return params, err
+	}
+	free := limit - size
+	start := len(evidence)
+	for start > 0 && len(evidence[start-1]) <= free {
+		// Each added block precedes the reply in the same text field. Remove the two JSON
+		// quotes and charge four bytes for the escaped blank line between blocks.
+		quoted, err := json.Marshal(evidence[start-1])
+		if err != nil {
+			return params, &CheckError{Class: "input_budget", Err: err}
+		}
+		cost := len(quoted) - 2 + len(`\n\n`)
+		if cost > free {
+			break
+		}
+		free -= cost
+		start--
+	}
+	if start < len(evidence) {
+		r.Tail = strings.Join(append(evidence[start:], r.Tail), "\n\n")
+		params = build()
+		if size, err = measure(params); err != nil {
+			return params, err
+		}
+	}
+	// Reducing max_tokens can only shorten the serialized body measured above.
+	input := (size + bytesPerToken - 1) / bytesPerToken
+	params.MaxTokens = min(params.MaxTokens, int64(localContextTokens-input))
+	return params, nil
 }
 
 type cached struct {
@@ -318,6 +385,8 @@ func (e *CheckError) Error() string {
 	return e.Class
 }
 func (e *CheckError) Unwrap() error { return e.Err }
+
+var errSkipIfMatched = errors.New("the transcript window matches TOTE_SKIP_IF, so it is not sent")
 
 // ErrorClass returns a short label for an error, with no free text from the error.
 func ErrorClass(err error) string {
@@ -346,9 +415,6 @@ func ErrorClass(err error) string {
 func (c *Checker) Check(ctx context.Context, r *Rendered) (*Result, error) {
 	cfg := c.Cfg
 	rows := SplitRows(r.Reply)
-	if len(rows) == 0 { // all code or table rules: nothing to ask about, so no call
-		return &Result{Model: cfg.Model, CostKnown: true}, nil
-	}
 	var nb strings.Builder
 	for i, row := range rows {
 		if i > 0 {
@@ -357,7 +423,22 @@ func (c *Checker) Check(ctx context.Context, r *Rendered) (*Result, error) {
 		fmt.Fprintf(&nb, "%d. %s", i+1, row)
 	}
 	numbered := nb.String()
-	keyBytes, _ := json.Marshal([]string{cfg.Model, cfg.Effort, System, r.Stable, r.Tail, numbered})
+	view := *r
+	params, err := cfg.requestParams(&view, numbered)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.SkipIf != nil && cfg.SkipIf.MatchString(strings.ReplaceAll(view.Stable, Chunk, "\n\n")+"\n\n"+view.Tail) {
+		return nil, errSkipIfMatched
+	}
+	if len(rows) == 0 { // all code or table rules: nothing to ask about, so no call
+		return &Result{Model: cfg.Model, CostKnown: true}, nil
+	}
+	keyParts := []string{cfg.Model, cfg.Effort, System, view.Stable, view.Tail, numbered}
+	if params.MaxTokens != defaultMaxTokens {
+		keyParts = append(keyParts, strconv.FormatInt(params.MaxTokens, 10))
+	}
+	keyBytes, _ := json.Marshal(keyParts)
 	sum := sha256.Sum256(keyBytes)
 	path := filepath.Join(cfg.StateDir, "cache", hex.EncodeToString(sum[:])+".json")
 
@@ -379,11 +460,15 @@ func (c *Checker) Check(ctx context.Context, r *Rendered) (*Result, error) {
 		if b := os.Getenv("TOTE_BASE_URL"); b != "" { // tote's own variable, set on purpose, never inherited by accident
 			base = b
 		}
-		opts := append([]option.RequestOption{option.WithAPIKey(key), option.WithBaseURL(base),
+		opts := []option.RequestOption{option.WithAPIKey(key), option.WithBaseURL(base),
 			option.WithMaxRetries(2),
-			option.WithRequestTimeout(90 * time.Second)}, c.Opts...)
-		client := anthropic.NewClient(opts...)
-		msg, err := client.Messages.New(ctx, buildParams(cfg.Model, cfg.Effort, buildBlocks(r, numbered)))
+			option.WithRequestTimeout(cfg.requestTimeout())}
+		if cfg.Deadline > 0 {
+			// The SDK's default transport imposes its own ten-minute response-header timeout.
+			opts = append(opts, option.WithHTTPClient(http.DefaultClient))
+		}
+		client := anthropic.NewClient(append(opts, c.Opts...)...)
+		msg, err := client.Messages.New(ctx, params)
 		if err != nil {
 			return nil, err
 		}

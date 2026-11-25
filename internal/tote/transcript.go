@@ -485,6 +485,10 @@ type Rendered struct {
 	Tools        *Tools
 	Users        []User
 	Summary      Summary
+	// Keep block boundaries and pin positions so the request budget can evict whole evidence blocks.
+	// Transcript text can itself contain labels, blank lines and cache chunk separators.
+	blocks []string // before the selected reply
+	pinned map[int]bool
 }
 
 // ErrReplyNotFound means no assistant reply in the segment matched the target.
@@ -523,6 +527,33 @@ var (
 // Render builds one transcript text up to the target reply, labelling each source in place, windowed to
 // windowChars (0 means no window: everything is in Stable).
 func Render(events []*Event, target Target, windowChars int) (*Rendered, error) {
+	r, err := findReply(events, target)
+	if err != nil {
+		return nil, err
+	}
+	out := append(r.blocks, "[REPLY UNDER AUDIT]\n"+r.Reply)
+	if windowChars > 0 {
+		r.Stable, r.Tail = window(out, r.pinned, windowChars, 20, 40_000)
+	} else {
+		r.Stable = strings.Join(out, "\n\n")
+	}
+	return r, nil
+}
+
+// RenderForCheck defers windowing to the request builder when the numbered reply and
+// schema share a token budget. The default check can release old blocks after rendering.
+func (c *Config) RenderForCheck(events []*Event, target Target) (*Rendered, error) {
+	if c.WindowTokens > 0 {
+		return findReply(events, target)
+	}
+	r, err := Render(events, target, Window)
+	if r != nil {
+		r.blocks, r.pinned = nil, nil
+	}
+	return r, err
+}
+
+func findReply(events []*Event, target Target) (*Rendered, error) {
 	var last *Rendered
 	var out []string
 	tools := NewTools()
@@ -588,16 +619,7 @@ func Render(events []*Event, target Target, windowChars int) (*Rendered, error) 
 			case b.Type == "text" && e.Type == "assistant":
 				if target.matches(b.Text) {
 					// keep going: the last match is the reply, since an earlier one can share its opening words
-					out = append(out, "[REPLY UNDER AUDIT]\n"+b.Text)
-					r := &Rendered{Reply: b.Text, At: len(out) - 1, Tools: tools, Users: users, Summary: summary}
-					if windowChars > 0 {
-						r.Stable, r.Tail = window(out, pinned, windowChars, 20, 40_000)
-					} else {
-						r.Stable = strings.Join(out, "\n\n")
-					}
-					last = r
-					out[len(out)-1] = "[AGENT]\n" + b.Text
-					continue
+					last = &Rendered{Reply: b.Text, At: len(out), Tools: tools, Users: users, Summary: summary}
 				}
 				out = append(out, "[AGENT]\n"+b.Text)
 			case b.Type == "text" && e.Type == "user" && !strings.HasPrefix(b.Text, "<"):
@@ -622,9 +644,24 @@ func Render(events []*Event, target Target, windowChars int) (*Rendered, error) 
 		}
 	}
 	if last != nil {
+		last.blocks, last.pinned = out[:last.At], pinned
 		return last, nil
 	}
 	return nil, ErrReplyNotFound
+}
+
+// budgetTranscript separates fixed content from the evidence that can be removed, oldest first.
+// The raw reply in the transcript and the numbered copy in the request are both fixed.
+func (r *Rendered) budgetTranscript() (head string, evidence []string, reply string) {
+	var pins []string
+	for i, block := range r.blocks {
+		if r.pinned[i] {
+			pins = append(pins, block)
+		} else {
+			evidence = append(evidence, block)
+		}
+	}
+	return strings.Join(pins, "\n\n"), evidence, "[REPLY UNDER AUDIT]\n" + r.Reply
 }
 
 // window returns the instruction blocks plus the recent part of the transcript, as (stable, tail).

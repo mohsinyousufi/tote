@@ -175,7 +175,7 @@ func runCheck(args []string, out io.Writer) error {
 	var rend *tote.Rendered
 	seg := 0
 	for events := range tote.Segments(pos[0]) {
-		if r, err := tote.Render(events, tote.Target{Prefix: pos[1]}, tote.Window); err == nil {
+		if r, err := cfg.RenderForCheck(events, tote.Target{Prefix: pos[1]}); err == nil {
 			rend = r
 			break
 		}
@@ -184,10 +184,7 @@ func runCheck(args []string, out io.Writer) error {
 	if rend == nil {
 		return errors.New("reply not found")
 	}
-	if cfg.SkipIf != nil && cfg.SkipIf.MatchString(strings.ReplaceAll(rend.Stable, tote.Chunk, "\n\n")+"\n\n"+rend.Tail) {
-		return errors.New("the transcript window matches TOTE_SKIP_IF, so it is not sent")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.CheckDeadline(5*time.Minute))
 	defer cancel()
 	res, err := (&tote.Checker{Cfg: cfg}).Check(ctx, rend)
 	if err != nil {

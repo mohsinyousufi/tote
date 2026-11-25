@@ -3,8 +3,10 @@ package tote
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -47,6 +49,143 @@ type m = map[string]any
 func text(s string) m { return m{"type": "text", "text": s} }
 
 func asst(blocks ...m) m { return m{"type": "assistant", "message": m{"content": blocks}} }
+
+func userMessage(s string) m { return m{"type": "user", "message": m{"content": s}} }
+
+// Check the actual body captured after SDK serialization, independently of the production estimator.
+func checkedBody(t *testing.T, api *fakeAPI, budget int) string {
+	t.Helper()
+	if requests := api.requests.Load(); requests != 1 {
+		t.Fatalf("got %d Messages requests, want one", requests)
+	}
+	body := api.body.Load().([]byte)
+	var req struct {
+		MaxTokens int `json:"max_tokens"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	input := (len(body) + 2) / 3
+	if input > budget || req.MaxTokens < 1 || req.MaxTokens > 16000 || input+req.MaxTokens > 32768 {
+		t.Fatalf("wire input=%d, budget=%d, max_tokens=%d", input, budget, req.MaxTokens)
+	}
+	return string(body)
+}
+
+func TestCompleteBudgetAtGridBoundary(t *testing.T) {
+	for _, gridChars := range []int{39_999, 40_001} {
+		t.Run(strconv.Itoa(gridChars), func(t *testing.T) {
+			api := newFakeAPI(t, nil)
+			hookEnv(t, api)
+			const budget = 4200
+			t.Setenv("TOTE_WINDOW_TOKENS", strconv.Itoa(budget))
+			// The skip pattern must only see the retained transcript, even though the evicted
+			// block, system prompt and numbered-reply framing all contain matches.
+			t.Setenv("TOTE_SKIP_IF", "EVICT_ME|You wrote the reply below|YOUR REPLY")
+			recent := "recent evidence " + strings.Repeat("x", 5_000)
+			prefix := "EVICT_ME"
+			padding := gridChars - len("[USER]\n"+prefix+"[USER]\n"+recent+"[REPLY UNDER AUDIT]\n"+longReply)
+			path := writeLines(t,
+				userMessage(prefix+strings.Repeat("z", padding)),
+				m{"type": "attachment", "attachment": m{"type": "instructions", "files": []m{
+					{"path": "MEMORY.md", "content": "keep this memory"},
+				}}},
+				userMessage("This session is being continued from a pinned summary."),
+				userMessage(recent), asst(text(longReply)))
+			out := runHookWith(t, m{"session_id": "s", "transcript_path": path})
+			if out != "" {
+				t.Fatal(out)
+			}
+			body := checkedBody(t, api, budget)
+			for _, want := range []string{"keep this memory", "pinned summary", recent, "[REPLY UNDER AUDIT]", "1. The widget count"} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("missing retained block %.50q", want)
+				}
+			}
+			if strings.Contains(body, prefix) {
+				t.Fatal("sent the oldest block")
+			}
+			t.Setenv("TOTE_SKIP_IF", "recent evidence")
+			if out := runHookWith(t, m{"session_id": "s", "transcript_path": path}); !strings.Contains(out, "matches TOTE_SKIP_IF") || api.requests.Load() != 1 {
+				t.Fatalf("retained evidence failed to suppress check: out=%q requests=%d", out, api.requests.Load())
+			}
+		})
+	}
+}
+
+func TestCompleteBudgetMultibyteReply(t *testing.T) {
+	api := newFakeAPI(t, nil)
+	hookEnv(t, api)
+	const budget = 23_000
+	t.Setenv("TOTE_WINDOW_TOKENS", strconv.Itoa(budget))
+	reply := strings.Repeat("界", 8_500) + "."
+	recent := strings.Repeat("𐐀\n\"", 1200)
+	path := writeLines(t, userMessage("old "+strings.Repeat("a", 20_000)), userMessage(recent), asst(text(reply)))
+	if out := runHookWith(t, m{"session_id": "s", "transcript_path": path}); out != "" {
+		t.Fatal(out)
+	}
+	body := checkedBody(t, api, budget)
+	if strings.Count(body, reply) != 2 || !strings.Contains(body, "𐐀") || strings.Contains(body, "[USER]\\nold ") {
+		t.Fatal("expected both complete replies and only the newest evidence")
+	}
+}
+
+func TestFixedInputOverBudget(t *testing.T) {
+	for _, tc := range []struct{ name, summary, reply string }{
+		{"summary", strings.Repeat("summary ", 2_000), longReply},
+		{"multibyte reply", "", strings.Repeat("界", 2_000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, nil)
+			state := hookEnv(t, api)
+			t.Setenv("TOTE_WINDOW_TOKENS", "3600")
+			path := writeLines(t, userMessage("This session is being continued. "+tc.summary), asst(text(tc.reply)))
+			cfg, err := LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for events := range Segments(path) {
+				r, err := Render(events, Target{Full: tc.reply, Exact: true}, Window)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = (&Checker{Cfg: cfg}).Check(t.Context(), r)
+				var ce *CheckError
+				if !errors.As(err, &ce) || ce.Class != "input_budget" {
+					t.Fatalf("expected typed input_budget error, got %v", err)
+				}
+				break
+			}
+			out := runHookWith(t, m{"session_id": "s", "transcript_path": path})
+			log := logged(state)
+			if out != `{"systemMessage":"tote: the check failed (input_budget), so this reply is unchecked"}`+"\n" ||
+				api.requests.Load() != 0 || len(log) != 1 || log[0]["error"] != "input_budget" {
+				t.Fatalf("out=%q requests=%d log=%v", out, api.requests.Load(), log)
+			}
+		})
+	}
+}
+
+func TestFixedInputAtExactBudget(t *testing.T) {
+	api := newFakeAPI(t, nil)
+	hookEnv(t, api)
+	t.Setenv("TOTE_WINDOW_TOKENS", "4096")
+	in := m{"session_id": "s", "transcript_path": writeLines(t, asst(text(longReply)))}
+	if out := runHookWith(t, in); out != "" {
+		t.Fatal(out)
+	}
+	body := checkedBody(t, api, 4096)
+	exact := (len(body) + 2) / 3
+	t.Setenv("TOTE_WINDOW_TOKENS", strconv.Itoa(exact-1))
+	if out := runHookWith(t, in); !strings.Contains(out, "(input_budget)") || api.requests.Load() != 1 {
+		t.Fatalf("one token over budget with a cached response: out=%q requests=%d", out, api.requests.Load())
+	}
+	t.Setenv("TOTE_WINDOW_TOKENS", strconv.Itoa(exact))
+	t.Setenv("TOTE_REDACT", "1") // force a fresh request at the exact wire-size boundary
+	if out := runHookWith(t, in); out != "" || api.requests.Load() != 2 || string(api.body.Load().([]byte)) != body {
+		t.Fatalf("exact budget: out=%q requests=%d", out, api.requests.Load())
+	}
+}
 
 // Verify: a quote must really be in the cited source, before the reply.
 
