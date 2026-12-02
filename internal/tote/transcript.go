@@ -418,7 +418,7 @@ type Source struct {
 	Pos   int    // position in the rendered block list
 	Input string // the tool call's input as JSON, kept to catch self-citation
 
-	normText, normNoLine, normInput, normDecoded string
+	normText, normNoLine, normInput, normDecoded quoteText
 	prepared                                     bool
 }
 
@@ -427,8 +427,12 @@ func (s *Source) prep() {
 		return
 	}
 	s.prepared = true
-	s.normText, s.normNoLine = norm(s.Text), norm(lineNo.ReplaceAllString(s.Text, ""))
-	s.normInput, s.normDecoded = norm(s.Input), norm(callText(s.Input))
+	s.normText = normQuote(s.Text)
+	s.normNoLine = s.normText
+	if lineNo.MatchString(s.Text) {
+		s.normNoLine = normQuote(lineNo.ReplaceAllString(s.Text, ""))
+	}
+	s.normInput, s.normDecoded = normQuote(s.Input), normQuote(callText(s.Input))
 }
 
 // Tools holds sources by id, remembering insertion order.
@@ -754,46 +758,77 @@ func window(out []string, pinned map[int]bool, chars, step, jump int) (string, s
 }
 
 var (
-	lineStart = regexp.MustCompile(`^\s*([-*|#>]|\d+\.\s|` + "```" + `)`)
-	listMark  = regexp.MustCompile(`^([-*]|\d+\.)\s+`)
+	lineStart = regexp.MustCompile(`^([-*+|#>]|\d+[.)]\s)`)
+	listMark  = regexp.MustCompile(`^([-*+]|\d+[.)])\s+`)
 	lineSplit = regexp.MustCompile(`\r\n|\n|\r`)
+	heading   = regexp.MustCompile(`^#{1,6}(?:\s|$)`)
+	underline = regexp.MustCompile(`^(?:=+|-+)$`)
+	tableRule = regexp.MustCompile(`^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?$`)
 )
 
-// unwrap rejoins hard-wrapped prose: a line continues the previous one unless it starts a block or follows a blank.
-func unwrap(text string) []string {
-	var lines []string
-	raw := lineSplit.Split(text, -1)
-	if n := len(raw); n > 0 && raw[n-1] == "" {
-		raw = raw[:n-1]
-	}
-	for _, line := range raw {
-		if n := len(lines); n > 0 {
-			prev := strings.TrimSpace(lines[n-1])
-			if prev != "" && strings.TrimSpace(line) != "" && !lineStart.MatchString(line) &&
-				!strings.HasPrefix(prev, "|") && !strings.HasPrefix(prev, "#") && !strings.HasPrefix(prev, "```") {
-				lines[n-1] = strings.TrimRightFunc(lines[n-1], unicode.IsSpace) + " " + strings.TrimSpace(line)
-				continue
-			}
+// A colon on a standalone bold label introduces a section. Bold assertions
+// (even without a final period) and inline labels still go to the checker.
+func boldHeading(s string) bool {
+	for _, mark := range []string{"**", "__"} {
+		label, ok := strings.CutPrefix(strings.TrimSuffix(s, ":"), mark)
+		if !ok {
+			continue
 		}
-		lines = append(lines, line)
+		label, ok = strings.CutSuffix(label, mark)
+		if ok && !strings.Contains(label, mark) && (strings.HasSuffix(label, ":") || strings.HasSuffix(s, ":")) {
+			return true
+		}
 	}
-	return lines
+	return false
 }
 
-// splitSentences splits at whitespace that follows . ! or ? and precedes a capital, backtick, quote or paren.
+// afterCodeSpan skips through the matching backtick run. An unmatched run is
+// literal text, so sentence splitting resumes immediately after it.
+func afterCodeSpan(rs []rune, start int) int {
+	openEnd := start
+	for i := start; i < len(rs); i++ {
+		if rs[i] != '`' {
+			continue
+		}
+		end := i + 1
+		for end < len(rs) && rs[end] == '`' {
+			end++
+		}
+		if i == start {
+			openEnd = end
+		} else if end-i == openEnd-start {
+			return end
+		}
+		i = end - 1
+	}
+	return openEnd
+}
+
+// splitSentences splits prose at sentence endings outside inline code.
 func splitSentences(s string) []string {
 	rs := []rune(s)
 	var parts []string
 	start := 0
-	for i := 1; i < len(rs); i++ {
-		if !unicode.IsSpace(rs[i]) || unicode.IsSpace(rs[i-1]) || !strings.ContainsRune(".!?", rs[i-1]) {
+	for i := 0; i < len(rs); i++ {
+		if rs[i] == '`' {
+			i = afterCodeSpan(rs, i) - 1
+			continue
+		}
+		if i == 0 || !unicode.IsSpace(rs[i]) || unicode.IsSpace(rs[i-1]) {
+			continue
+		}
+		end := i
+		for end > start && strings.ContainsRune("*_", rs[end-1]) {
+			end--
+		}
+		if end == start || !strings.ContainsRune(".!?", rs[end-1]) {
 			continue
 		}
 		j := i
 		for j < len(rs) && unicode.IsSpace(rs[j]) {
 			j++
 		}
-		if j < len(rs) && (rs[j] >= 'A' && rs[j] <= 'Z' || strings.ContainsRune("`\"(", rs[j])) {
+		if j < len(rs) && (rs[end-1] == '?' || unicode.IsUpper(rs[j]) || strings.ContainsRune("`\"(*_", rs[j])) {
 			parts = append(parts, string(rs[start:i]))
 			start = j
 			i = j - 1
@@ -802,33 +837,168 @@ func splitSentences(s string) []string {
 	return append(parts, string(rs[start:]))
 }
 
-// SplitRows splits a reply into the numbered units the checker answers for: sentences, bullets, table rows, headings.
+// Require a comma to distinguish a condition from prose that mentions a plan.
+var plan = regexp.MustCompile(`(?i)^(?:(?:(?:when|once|if)\s+[^,;:.!?]+,|(?:next|then),?)\s+)?` +
+	`(?:i|we)(?:['’]ll|\s+will|\s+(?:plan|intend)\s+to|(?:['’]m| am|['’]re| are)\s+going\s+to)\b`)
+
+const offerAction = `(?:help|rerun|check|look|dig|open|run|start|merge|draft)`
+
+var offer = regexp.MustCompile(`(?i)^(?:want me to|would you like me to|let me know if|(?:i['’]m |i am )?happy to ` + offerAction +
+	`|if you (?:want|like|prefer),? i can ` + offerAction + `|i can ` + offerAction + `\b.* if you (?:want|like|prefer))\b`)
+var question = regexp.MustCompile(`(?i)^(?:who|whom|whose|what|which|when|where|why|how|am|is|are|was|were|do|does|did|have|has|had|can|could|will|would|shall|should|may|might|must|want)\b`)
+var clauseMarker = regexp.MustCompile(`(?i)[:;]\s|\s[—–-]\s|\b(?:because|since|but|as)\b`)
+
+func nonClaim(s string) bool {
+	// Strip emphasis around a question or intention for this decision only.
+	s = strings.Trim(s, "*_")
+	// A plan or offer can carry a factual clause, even in a question.
+	if plan.MatchString(s) || offer.MatchString(s) {
+		return !clauseMarker.MatchString(s)
+	}
+	return strings.HasSuffix(s, "?") && question.MatchString(s)
+}
+
+// SplitRows returns just the sentences, bullets and table data rows to be numbered for the checker.
 func SplitRows(reply string) []string {
 	var rows []string
-	inCode := false
-	for _, line := range unwrap(reply) {
-		s := strings.TrimSpace(line)
-		if strings.HasPrefix(s, "```") {
-			inCode = !inCode
-			continue
+	var prose strings.Builder
+	flush := func() {
+		if prose.Len() == 0 {
+			return
 		}
-		if s == "" || inCode || strings.Trim(s, "|-: ") == "" {
-			continue
-		}
-		if strings.HasPrefix(s, "|") || strings.HasPrefix(s, "#") {
-			rows = append(rows, s)
-			continue
-		}
-		for _, x := range splitSentences(listMark.ReplaceAllString(s, "")) {
-			if strings.TrimSpace(x) != "" {
-				rows = append(rows, x)
+		for _, s := range splitSentences(listMark.ReplaceAllString(prose.String(), "")) {
+			if s != "" && !nonClaim(s) {
+				rows = append(rows, s)
 			}
 		}
+		prose.Reset()
 	}
+
+	lines := lineSplit.Split(reply, -1)
+	inCode, inTable := false, false
+	for i := 0; i < len(lines); i++ {
+		s := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(s, "```") {
+			flush()
+			inCode, inTable = !inCode, false
+			continue
+		}
+		if inCode {
+			continue
+		}
+		hasPipe := strings.Contains(s, "|")
+		if s != "" && i+1 < len(lines) {
+			next := strings.TrimSpace(lines[i+1])
+			if hasPipe && isTableRule(next) {
+				flush()
+				inTable = true
+				i++ // header and delimiter
+				continue
+			}
+			startsParagraph := i == 0 || strings.TrimSpace(lines[i-1]) == ""
+			if startsParagraph && !inTable && underline.MatchString(next) && !lineStart.MatchString(s) {
+				i++ // Setext heading and underline
+				continue
+			}
+		}
+		inTable = inTable && hasPipe
+		switch {
+		case strings.Trim(s, "|-: \t") == "", underline.MatchString(s):
+			flush()
+		case inTable || strings.HasPrefix(s, "|"):
+			flush()
+			rows = append(rows, s)
+		case heading.MatchString(s), boldHeading(s):
+			flush()
+		default:
+			if lineStart.MatchString(s) {
+				flush()
+			}
+			if prose.Len() > 0 {
+				prose.WriteByte(' ')
+			}
+			prose.WriteString(s)
+		}
+	}
+	flush()
 	return rows
 }
 
 func norm(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func isTableRule(s string) bool {
+	return strings.Contains(s, "|") && tableRule.MatchString(s)
+}
+
+var cellPipes = strings.NewReplacer(`\|`, "|", "|", " ")
+var quoteTypography = strings.NewReplacer(
+	"‘", "'", "’", "'", "“", `"`, "”", `"`,
+	"‐", "-", "‑", "-", "‒", "-", "–", "-", "—", "-", "―", "-", "−", "-",
+)
+
+// Match paired inline markers. Leave identifier underscores and arithmetic
+// operators alone. Backticked contents are literal during the emphasis passes.
+const codeSpan = "`+([^`]+)`+"
+
+var (
+	starEmphasis  = regexp.MustCompile("(" + codeSpan + `)|\B\*{1,3}([^*\s](?:[^*]*?[^*\s])?)\*{1,3}\B`)
+	underEmphasis = regexp.MustCompile("(" + codeSpan + `)|\b_{1,3}([^_\s](?:.*?[^_\s])?)_{1,3}\b`)
+	backticks     = regexp.MustCompile(codeSpan)
+)
+
+// Keep the original whitespace-only form as well: a verbatim excerpt can
+// start or end inside a Markdown span without including both markers.
+type quoteText struct{ verbatim, formatted, tableRows string }
+
+func normQuote(s string) quoteText {
+	q := quoteText{verbatim: norm(s)}
+	if !strings.Contains(s, "|") {
+		q.formatted = quoteWords(s)
+		return q
+	}
+
+	// A pipe in other tool text, such as a shell pipeline, can change its meaning.
+	lines := lineSplit.Split(s, -1)
+	var tables []string
+	inTable := false
+	for i, line := range lines {
+		row := strings.TrimSpace(line)
+		inTable = strings.Contains(row, "|") && (inTable || isTableRule(row) ||
+			i+1 < len(lines) && isTableRule(strings.TrimSpace(lines[i+1])))
+		if inTable || strings.HasPrefix(row, "|") || strings.HasSuffix(row, "|") {
+			lines[i] = cellPipes.Replace(line)
+			tables = append(tables, quoteWords(lines[i]))
+		}
+	}
+	q.formatted = quoteWords(strings.Join(lines, "\n"))
+	q.tableRows = strings.Join(tables, "\n")
+	return q
+}
+
+func quoteWords(formatted string) string {
+	if strings.Contains(formatted, "*") {
+		formatted = starEmphasis.ReplaceAllString(formatted, "$1$3")
+	}
+	if strings.Contains(formatted, "_") {
+		formatted = underEmphasis.ReplaceAllString(formatted, "$1$3")
+	}
+	if strings.Contains(formatted, "`") {
+		formatted = backticks.ReplaceAllString(formatted, "$1")
+	}
+	return norm(strings.ToLower(quoteTypography.Replace(formatted)))
+}
+
+func (s quoteText) contains(q quoteText) bool {
+	if strings.Contains(s.verbatim, q.verbatim) || strings.Contains(s.formatted, q.formatted) {
+		return true
+	}
+	// An excerpt from a table can omit the outer pipes and keep an inner one.
+	if s.tableRows != "" && strings.Contains(q.formatted, "|") {
+		cells := norm(cellPipes.Replace(q.formatted))
+		return cells != "" && strings.Contains(s.tableRows, cells)
+	}
+	return false
+}
 
 var lineNo = regexp.MustCompile(`(?m)^\s*\d+(?:\t|→)`)
 
@@ -877,32 +1047,33 @@ type Claim struct {
 	FallbackCall  string // set by Verify: another output rescued a long quote
 }
 
-// Verify reports whether the quote is an exact substring of the cited source, and the source comes before the reply
-// at position `at`.
+// Verify reports whether the quote is an exact substring after formatting normalization, and the cited source precedes the reply.
 func Verify(c *Claim, at int, tools *Tools, users []User, summary Summary) bool {
-	q := norm(c.Quote)
-	if q == "" {
+	q := normQuote(c.Quote)
+	if q.formatted == "" {
 		return false
 	}
 	inInput := func(s *Source) bool {
 		// the input is stored as JSON, where quotes, newlines and non-ASCII are escaped; match the decoded values too
 		s.prep()
-		return s.Pos < at && (strings.Contains(s.normInput, q) || strings.Contains(s.normDecoded, q))
+		return s.Pos < at && (s.normInput.contains(q) || s.normDecoded.contains(q))
 	}
 	has := func(s *Source) bool {
 		// Claude Code's Read output starts each line with "N\t"; a quote that spans lines skips those prefixes
 		s.prep()
-		return s.Pos < at && (strings.Contains(s.normText, q) || strings.Contains(s.normNoLine, q))
+		return s.Pos < at && (s.normText.contains(q) || s.normNoLine.contains(q))
 	}
 	inUsers := func() bool {
 		for _, u := range users {
-			if u.Pos < at && strings.Contains(norm(u.Text), q) {
+			if u.Pos < at && normQuote(u.Text).contains(q) {
 				return true
 			}
 		}
 		return false
 	}
-	inSummary := summary.Pos >= 0 && summary.Pos < at && strings.Contains(norm(summary.Text), q)
+	inSummary := func() bool {
+		return summary.Pos >= 0 && summary.Pos < at && normQuote(summary.Text).contains(q)
+	}
 	switch c.Backing {
 	case "tool_call":
 		// the checker sometimes files a quote under the wrong half of the same call, so the cited call's input and
@@ -926,7 +1097,7 @@ func Verify(c *Claim, at int, tools *Tools, users []User, summary Summary) bool 
 		}
 		// the checker sometimes names the wrong call id for a quote it copied exactly. Only a long quote may be rescued
 		// by another output, since a short one ("passed", "main") turns up somewhere in any long session
-		if runeLen(q) < FallbackMin {
+		if runeLen(q.formatted) < FallbackMin {
 			return false
 		}
 		for _, id := range tools.Order {
@@ -938,9 +1109,9 @@ func Verify(c *Claim, at int, tools *Tools, users []User, summary Summary) bool 
 		return false
 	case "user_message":
 		// a user message from before the last compaction survives only as a quote in the summary
-		return inUsers() || inSummary
+		return inUsers() || inSummary()
 	case "summary":
-		return inSummary || inUsers()
+		return inSummary() || inUsers()
 	}
 	return false
 }

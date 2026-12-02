@@ -319,7 +319,7 @@ func TestClassify(t *testing.T) {
 		wantRow int
 	}{
 		{"sure and quote present", Verdict{Row: 1, Kind: "fact", Verdict: "sure", QuickCheck: true, Source: "[OUTPUT t1]", Quote: "42 rows"}, "", 1},
-		{"sure with a made-up quote", Verdict{Row: 2, Kind: "fact", Verdict: "sure", QuickCheck: true, Source: "t1", Quote: "43 rows"}, FlagQuoteGone, 2},
+		{"sure with a made-up quote", Verdict{Row: 2, Kind: "fact", Verdict: "sure", QuickCheck: true, Source: "t1", Quote: "**43** ROWS"}, FlagQuoteGone, 2},
 		{"sure, quick_check false, bad quote is flagged", Verdict{Row: 2, Kind: "fact", Verdict: "sure", QuickCheck: false, Source: "t1", Quote: "43 rows"}, FlagQuoteGone, 2},
 		{"sure, quick_check false, good quote is judged", Verdict{Row: 1, Kind: "fact", Verdict: "sure", QuickCheck: false, Source: "t1", Quote: "42 rows"}, "judged", 1},
 		{"judgement stays judged", Verdict{Row: 3, Kind: "judgement", Verdict: "sure", QuickCheck: true, Source: "t1", Quote: "nope"}, "judged", 3},
@@ -397,6 +397,7 @@ func TestRequestBody(t *testing.T) {
 		rend, _ = Render(events, Target{Prefix: "The widget count"}, Window)
 		break
 	}
+	rend.Reply = "## Count\nThe widget count is 41. Want me to recount? I’ll check. The count is odd."
 	res, err := (&Checker{Cfg: cfg, Opts: []option.RequestOption{option.WithBaseURL(api.srv.URL)}}).Check(t.Context(), rend)
 	if err != nil {
 		t.Fatal(err)
@@ -421,7 +422,7 @@ func TestRequestBody(t *testing.T) {
 		t.Fatalf("model/system: %v", req)
 	}
 	blocks := req.Messages[0].Content
-	if !strings.HasPrefix(blocks[0]["text"].(string), "TRANSCRIPT\n\n") || !strings.HasPrefix(blocks[len(blocks)-1]["text"].(string), "YOUR REPLY\n\n1. ") {
+	if !strings.HasPrefix(blocks[0]["text"].(string), "TRANSCRIPT\n\n") || blocks[len(blocks)-1]["text"] != "YOUR REPLY\n\n1. The widget count is 41.\n2. The count is odd." {
 		t.Fatalf("blocks: %v", blocks)
 	}
 	marked := 0

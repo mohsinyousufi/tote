@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -207,12 +208,53 @@ func TestVerify(t *testing.T) {
 		{"short quote not rescued", toolsOf("c1", &Source{Text: "unrelated", Pos: 1}, "c2", &Source{Text: "before " + long + " after", Pos: 2}),
 			Claim{Quote: "before", CallID: "c1", Backing: "tool_output"}, 5, false},
 		{"read output with line numbers", toolsOf("c1", &Source{Text: "     1\tfoo\n     2\tbar", Pos: 1}), Claim{Quote: "foo bar", CallID: "c1", Backing: "tool_output"}, 5, true},
+		{"table without outer pipes", toolsOf("c1", &Source{Text: "Job | Result\n--- | ---\nBuild|PASS", Pos: 1}), Claim{Quote: "build pass", CallID: "c1", Backing: "tool_output"}, 5, true},
+		{"partial table quote", toolsOf("c1", &Source{Text: "| Build | **42** | PASSED |", Pos: 1}), Claim{Quote: "42|passed", CallID: "c1", Backing: "tool_output"}, 5, true},
+		{"verbatim excerpt ends inside emphasis", toolsOf("c1", &Source{Text: "status: **build passed**", Pos: 1}), Claim{Quote: "status: **build", CallID: "c1", Backing: "tool_output"}, 5, true},
+		{"only table formatting", toolsOf("c1", &Source{Text: "| build | 42 |", Pos: 1}), Claim{Quote: "| |", CallID: "c1", Backing: "tool_output"}, 5, false},
 		{"empty quote", toolsOf("c1", &Source{Text: "x", Pos: 1}), Claim{Quote: "  ", CallID: "c1", Backing: "tool_output"}, 5, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if got := Verify(&c.claim, c.at, c.tools, nil, Summary{Pos: -1}); got != c.want {
 				t.Fatalf("Verify = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// Exercise both directions: the checker may add formatting or leave it out.
+func TestVerifyQuoteFormatting(t *testing.T) {
+	for _, tc := range []struct {
+		name, output, quote string
+		want                bool
+	}{
+		{"emphasis", "jobs: **two passed** and *one skipped*", "jobs: two passed and one skipped", true},
+		{"underscore emphasis", "jobs: __two passed__ and _one skipped_", "jobs: two passed and one skipped", true},
+		{"backticks", "read `cache_key` first", "read cache_key first", true},
+		{"emphasis around code", "**`cache_key`** is ready", "cache_key is ready", true},
+		{"literal code underscores", "read `__init__` first", "read init first", false},
+		{"table cells", "|jobs|two passed|", "jobs two passed", true},
+		{"whitespace", "two\n  passed\tand\u00a0one skipped", "two passed and one skipped", true},
+		{"quotation marks", "the “job” isn’t ‘ready’", `the "job" isn't 'ready'`, true},
+		{"dashes", "read‑only — rows 2–4", "read-only - rows 2-4", true},
+		{"case", "Build PASSÉ", "build passé", true},
+		{"mixed formatting", "| **Build** | `42` | “PASSED” |", `build 42 "passed"`, true},
+		{"made-up word", "| **Build** | `42` | “PASSED” |", `build 42 "failed"`, false},
+		{"missing negation", "build did **not** pass", "build did pass", false},
+		{"word order", "two passed, one skipped", "one passed, two skipped", false},
+		{"literal pipeline", "list | sort", "list sort", false},
+		{"cell boundary", "|cache|key|", "cachekey", false},
+		{"identifier underscores", "use cache_key_id here", "use cachekeyid here", false},
+		{"arithmetic operators", "result = a * b * c", "result = a b c", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pair := range [][2]string{{tc.output, tc.quote}, {tc.quote, tc.output}} {
+				tools := toolsOf("c1", &Source{Text: pair[0], Pos: 1})
+				claim := Claim{Quote: pair[1], CallID: "c1", Backing: "tool_output"}
+				if got := Verify(&claim, 5, tools, nil, Summary{Pos: -1}); got != tc.want {
+					t.Errorf("Verify(%q in %q) = %v, want %v", pair[1], pair[0], got, tc.want)
+				}
 			}
 		})
 	}
@@ -367,10 +409,78 @@ func TestWindowHeadSurvivesAStartMove(t *testing.T) {
 }
 
 func TestSplitRows(t *testing.T) {
-	got := SplitRows("The cache is 40k. It holds `x.go` files.\n\n- First point here\n  continued line\n| a | b |\n|---|---|\n```\ncode. Here.\n```\nDone.")
-	want := []string{"The cache is 40k.", "It holds `x.go` files.", "First point here continued line", "| a | b |", "Done."}
-	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("got %q", got)
+	for _, tc := range []struct {
+		name, reply string
+		want        []string
+	}{
+		{"prose bullets and code", "The cache is 40k. It holds `x.go` files.\n\n- First point here\n  continued line\n```\ncode. Here.\n```\nDone.",
+			[]string{"The cache is 40k.", "It holds `x.go` files.", "First point here continued line", "Done."}},
+		{"heading", "## Results\n#42 passed.", []string{"#42 passed."}},
+		{"underlined heading", "Results\n=======\nThe build passed.", []string{"The build passed."}},
+		{"dash underline after wrapped fact", "The build passed and\nlint is clean.\n---", []string{"The build passed and lint is clean."}},
+		{"equals underline after wrapped fact", "The build passed and\nlint is clean.\n===\n\nDetails\n---\nTwo jobs ran.", []string{"The build passed and lint is clean.", "Two jobs ran."}},
+		{"bold label", "**Next steps:**\n**Build:** two tests passed.", []string{"**Build:** two tests passed."}},
+		{"bold fact without punctuation", "**Two tests passed**", []string{"**Two tests passed**"}},
+		{"bold fact", "**Two tests passed.**", []string{"**Two tests passed.**"}},
+		{"table header", "Before.\n| Job | Result |\n| :--- | ---: |\n| build | passed |\nAfter.", []string{"Before.", "| build | passed |", "After."}},
+		{"table without outer pipes", "Job | Result\n:--- | ---:\nbuild | passed\nlint | passed", []string{"build | passed", "lint | passed"}},
+		{"separator only", "| :--- | ---: |", nil},
+		{"table row without header", "| build | 42 |", []string{"| build | 42 |"}},
+		{"question", "The build passed. Which jobs ran? Two jobs ran. Want a summary?", []string{"The build passed.", "Two jobs ran."}},
+		{"question before lowercase tool name", "Want me to rerun it? go test passed.", []string{"go test passed."}},
+		{"question mark inside inline code", "Line 12 uses `a ? b : c` to pick the port.", []string{"Line 12 uses `a ? b : c` to pick the port."}},
+		{"nested backtick inside inline code", "SQL uses ``SELECT `id` WHERE x = ? AND y = ?``. Did it run? Two rows matched.", []string{"SQL uses ``SELECT `id` WHERE x = ? AND y = ?``.", "Two rows matched."}},
+		{"fact before question", "18 tests passed, want me to merge?", []string{"18 tests passed, want me to merge?"}},
+		{"emphasized question and fact", "**Which jobs ran?** **Two jobs ran.**", []string{"**Two jobs ran.**"}},
+		{"conditional offer and capability", "I can rerun it if you like. I can see two failures.", []string{"I can see two failures."}},
+		{"offer", "- Want me to check?\n- Happy to rerun it.\n- I ran two tests.", []string{"I ran two tests."}},
+		{"happy to report a fact", "Happy to report all 42 tests passed.", []string{"Happy to report all 42 tests passed."}},
+		{"can confirm a fact", "I can confirm the build passed if you want details. I can open a PR if you want.", []string{"I can confirm the build passed if you want details."}},
+		{"first-person plans", "I'll check. I’ll rerun it. I will report back. I checked the log.", []string{"I checked the log."}},
+		{"fact after first-person lead-in", "I'll be honest: the migration failed. I'll run the tests next.", []string{"I'll be honest: the migration failed."}},
+		{"conditional plan", "When it finishes, I'll send the results. The build is running.", []string{"The build is running."}},
+		{"past fact before conditional plan", "When I ran go test it failed and I'll fix it.", []string{"When I ran go test it failed and I'll fix it."}},
+		{"factual mention of a plan", "The log says \"I'll retry\".", []string{"The log says \"I'll retry\"."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SplitRows(tc.reply); !slices.Equal(got, tc.want) {
+				t.Fatalf("SplitRows = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSplitRowsPlansAndOffers(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		keep  bool
+	}{
+		{"I'll skip the docs update because the README already covers this flag.", true},
+		{"I'll push a fix; the root cause is the stale cache.", true},
+		{"I'll leave the retry logic as is — it already handles the 429 case.", true},
+		{"We'll need a migration since the `users` table has no `email` column.", true},
+		{"I'm going to be direct — the deploy failed.", true},
+		{"If it fails again, I'll revert — it failed twice already.", true},
+		{"Let me know if you want the full log; the build failed on step 3.", true},
+		{"Happy to dig further, but all 42 tests already pass.", true},
+		{"Want me to rerun it since the build failed?", true},
+		{"I'll retry as the lock has expired.", true},
+		{"Happy to help – the fix is ready.", true},
+		{"I'll retry - the lock has expired.", true},
+		{"I'll run the tests next.", false},
+		{"Want me to merge it?", false},
+		{"Happy to help.", false},
+		{"I'll re-run the basic checks.", false},
+	} {
+		t.Run(tc.reply, func(t *testing.T) {
+			var want []string
+			if tc.keep {
+				want = []string{tc.reply}
+			}
+			if got := SplitRows(tc.reply); !slices.Equal(got, want) {
+				t.Fatalf("SplitRows = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
